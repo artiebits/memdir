@@ -21,6 +21,7 @@ import {
 import {
   PersistentSession,
   extractItemText,
+  getCurrentSessionId,
   listSessions,
   readSessionItems,
   type PersistentSessionOptions,
@@ -180,11 +181,77 @@ export class Memdir {
     return createToolDefinitions(this, options)
   }
 
-  /** Run Idle Memory Consolidation (ADD / UPDATE / DELETE / NOOP, NOOP-first). */
-  async consolidate(options: ConsolidateOptions): Promise<ConsolidateResult> {
+  /** Dispatch a tool call by name from any LLM SDK (OpenAI, Gemini, Anthropic, etc.). */
+  async executeTool(
+    name: string,
+    args: Record<string, unknown> = {},
+    options: CreateToolsOptions = {},
+  ): Promise<string> {
+    const def = this.tools(options).find((t) => t.name === name)
+    if (!def) return `Error: unknown memdir tool '${name}'.`
+    return def.execute(args)
+  }
+
+  async #readNewSessionMessages(
+    sessionId: string | undefined,
+    watermarkPrefix: string,
+  ): Promise<{
+    sessionId: string | null
+    messages: Array<{ role: string; content: string; timestamp?: string }>
+    nextWatermark: number
+  }> {
+    const resolvedId = sessionId ?? (await getCurrentSessionId(this.dir))
+    if (!resolvedId) {
+      return { sessionId: null, messages: [], nextWatermark: 0 }
+    }
+    const items = await readSessionItems(this.dir, resolvedId)
+    const metaKey = `${watermarkPrefix}:${resolvedId}`
+    const prev = Number(this.searchIndex.getMeta(metaKey) ?? "0") || 0
+    const slice = items.slice(prev)
+    const messages: Array<{ role: string; content: string; timestamp?: string }> = []
+    for (const item of slice) {
+      if (item.type === "compaction_marker" || item.type === "reasoning") continue
+      if (item.role !== "user" && item.role !== "assistant" && item.role !== "model") continue
+      const text = extractItemText(item)
+      if (!text) continue
+      messages.push({
+        role: item.role,
+        content: text,
+        timestamp: typeof item._savedAt === "string" ? item._savedAt.slice(0, 16).replace("T", " ") : undefined,
+      })
+    }
+    return { sessionId: resolvedId, messages, nextWatermark: items.length }
+  }
+
+  /**
+   * Run Idle Memory Consolidation (ADD / UPDATE / DELETE / NOOP, NOOP-first).
+   * Omit `messages` to automatically read only new turns since the last run.
+   */
+  async consolidate(
+    options: Omit<ConsolidateOptions, "messages"> & {
+      messages?: ConsolidateOptions["messages"]
+      sessionId?: string
+    },
+  ): Promise<ConsolidateResult> {
     await this.ensureInitialized()
-    const res = await this.sleep.consolidate(options)
+    let messages = options.messages
+    let watermarkKey: string | null = null
+    let nextWatermark = 0
+
+    if (!messages) {
+      const loaded = await this.#readNewSessionMessages(options.sessionId, "consolidate")
+      messages = loaded.messages
+      if (loaded.sessionId) {
+        watermarkKey = `consolidate:${loaded.sessionId}`
+        nextWatermark = loaded.nextWatermark
+      }
+    }
+
+    const res = await this.sleep.consolidate({ ...options, messages })
     if (res.status === "ok") {
+      if (watermarkKey && nextWatermark > 0) {
+        this.searchIndex.setMeta(watermarkKey, String(nextWatermark))
+      }
       // Keep search index aligned with updated MEMORY.md
       for (const key of res.deletedKeys) {
         this.searchIndex.removeById(`memory:${key}`)
@@ -206,10 +273,35 @@ export class Memdir {
     return res
   }
 
-  /** Run Nightly Reflection / Dreaming (concrete quirks -> AGENTS.md + dated dream note). */
-  async dream(options: DreamOptions): Promise<DreamResult> {
+  /**
+   * Run Nightly Reflection / Dreaming (concrete quirks -> AGENTS.md + dated dream note).
+   * Omit `messages` to automatically read only new turns since the last dream.
+   */
+  async dream(
+    options: Omit<DreamOptions, "messages"> & {
+      messages?: DreamOptions["messages"]
+      sessionId?: string
+    },
+  ): Promise<DreamResult> {
     await this.ensureInitialized()
-    return this.sleep.dream(options)
+    let messages = options.messages
+    let watermarkKey: string | null = null
+    let nextWatermark = 0
+
+    if (!messages) {
+      const loaded = await this.#readNewSessionMessages(options.sessionId, "dream")
+      messages = loaded.messages
+      if (loaded.sessionId) {
+        watermarkKey = `dream:${loaded.sessionId}`
+        nextWatermark = loaded.nextWatermark
+      }
+    }
+
+    const res = await this.sleep.dream({ ...options, messages })
+    if (res.status === "ok" && watermarkKey && nextWatermark > 0) {
+      this.searchIndex.setMeta(watermarkKey, String(nextWatermark))
+    }
+    return res
   }
 
   /** One-shot backfill of existing JSONL sessions and MEMORY.md into SQLite FTS5. */

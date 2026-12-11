@@ -267,6 +267,16 @@ class SessionIndex {
   }
 }
 
+export async function getCurrentSessionId(dir: string): Promise<string | null> {
+  const text = await readSafe(path.join(dir, "sessions.json"))
+  if (!text) return null
+  try {
+    return (JSON.parse(text) as SessionIndexData).current ?? null
+  } catch {
+    return null
+  }
+}
+
 export async function listSessions(dir: string): Promise<SessionEntry[]> {
   const text = await readSafe(path.join(dir, "sessions.json"))
   if (!text) return []
@@ -473,6 +483,35 @@ export class PersistentSession {
       return visible.slice(-limit)
     }
     return visible
+  }
+
+  /** Convenience helper for any LLM SDK: append one user + assistant turn cleanly. */
+  async addTurn(userText: string, assistantText: string): Promise<void> {
+    const items: SessionItem[] = []
+    if (userText.trim()) {
+      items.push({ type: "message", role: "user", content: userText })
+    }
+    if (assistantText.trim()) {
+      items.push({
+        type: "message",
+        role: "assistant",
+        status: "completed",
+        content: assistantText,
+      })
+    }
+    if (items.length > 0) {
+      await this.addItems(items)
+    }
+  }
+
+  /** Convenience helper for any LLM SDK: append a single user or assistant message. */
+  async addMessage(role: "user" | "assistant", content: string): Promise<void> {
+    if (!content.trim()) return
+    await this.addItems([
+      role === "assistant"
+        ? { type: "message", role: "assistant", status: "completed", content }
+        : { type: "message", role: "user", content },
+    ])
   }
 
   async addItems(items: SessionItem[]): Promise<void> {

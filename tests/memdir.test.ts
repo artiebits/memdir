@@ -67,6 +67,39 @@ test("createMemdir end-to-end: cache-optimal prompt order, tools, session indexi
       oaTools.map((t) => t.name),
       ["memory_write", "memory_delete", "memory_search", "style_update"],
     )
+
+    // Convenience helpers: executeTool + session.addTurn + watermark-aware consolidate/dream
+    const execRes = await mem.executeTool("memory_write", {
+      key: "coffee_pref",
+      value: "Drinks espresso",
+      category: "preference",
+    })
+    assert.match(execRes, /Saved \[preference\] coffee_pref/)
+
+    await session.addTurn("I also train Muay Thai in Rawai.", "Awesome, noted.")
+    let consolidateCalls = 0
+    const c1 = await mem.consolidate({
+      complete: async () => {
+        consolidateCalls++
+        return JSON.stringify({
+          upserts: [{ key: "training", value: "Trains Muay Thai in Rawai", category: "preference" }],
+          deletes: [],
+        })
+      },
+    })
+    assert.equal(c1.status, "ok")
+    assert.equal(c1.upserted, 1)
+    assert.equal(consolidateCalls, 1)
+
+    // Second run with no new messages -> skips with 0 LLM calls!
+    const c2 = await mem.consolidate({
+      complete: async () => {
+        consolidateCalls++
+        return "{}"
+      },
+    })
+    assert.equal(c2.status, "skipped")
+    assert.equal(consolidateCalls, 1)
   } finally {
     mem.close()
   }
