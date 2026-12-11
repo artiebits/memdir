@@ -1,84 +1,115 @@
 # memdir
 
-Context and memory management for agents that learn over time.
+Zero-dependency memory and context management for AI agents that learn over time.
 
-## The problem
+Built on plain Markdown files, Node's built-in SQLite FTS5, append-only JSONL transcripts, and sleep-time consolidation.
 
-Sessions end. Memory clears. Without a way to carry the past forward, an agent is just a task-oriented tool. It never becomes something that feels like the same “person” from one conversation to the next.
+## Why memdir
 
-The bigger goal is not just remembering things, but building a persistent self that sees its past and future versions as the same identity. This enables long-term learning and relationships.
+Sessions end and context windows fill up. Without durable memory and identity, an agent starts cold every time.
 
-A static SOUL.md injected into the system prompt gives you persistent identity too — the same text every run, even if you switch models.
+memdir gives any agent a transparent folder on disk (`~/.memdir` by default):
 
-But it stays the same over months and years.
-
-The goal is to give the agent the ability to build identity and memory that persist and evolve across sessions, model swaps, and changing environments.
-
-## Installation
-
+```text
+~/.memdir/
+├── SOUL.md              # Persona and editable user style preferences
+├── MEMORY.md            # Structured long-term facts, preferences, commitments
+├── AGENTS.md            # Capped operational lessons and site/tool quirks
+├── dreams/YYYY-MM-DD.md # Dated reflection notes from nightly runs
+├── search.sqlite        # Built-in SQLite FTS5 index (plus optional vector embeddings)
+├── sessions.json        # Session metadata
+└── session-<id>.jsonl   # Append-only raw transcripts with compaction markers
 ```
-npm i memdir
+
+Zero runtime dependencies. Requires Node 22.5+ (for built-in `node:sqlite`).
+
+## Install
+
+```bash
+npm install memdir
 ```
 
-
-## Compatibility
-
-It works with any LLM that supports tool calling — gpt-4o, Gemma, Qwen, DeepSeek, Kimi, Llama, and more. Tool calling is the mechanism by which the model can write, read and edit memory at the right moments. 
-
-## Usage
+## Quick start (any LLM SDK)
 
 ```ts
-import { PersistentSession, loadMemoryPrompt, getMemoryTools } from "memdir"
+import { createMemdir } from "memdir"
 
-// `PersistentSession` manages the conversation history.
-// Pass compactionClient and compactionModel to enable summarisation.
-const session = new PersistentSession({
-  compactionClient: client,
-  compactionModel: "gemma4:e4b",
+const mem = createMemdir({ dir: "./data/brain" })
+const session = mem.session({
+  onCompact: async (transcript) => myLlm(`Summarize:\n${transcript}`),
 })
 
-const buildSystemPrompt = async () => {
-  const memoryPrompt = await loadMemoryPrompt()
-  return `You are a helpful assistant.\n\n${memoryPrompt}`
-}
+// Cache-optimal prompt: static SOUL.md + rules first, dynamic MEMORY.md + AGENTS.md last
+const systemPrompt = await mem.buildPrompt()
+
+// SDK-agnostic tools: memory_write, memory_delete, memory_search, style_update
+const tools = mem.tools()
+```
+
+### Using with `@openai/agents`
+
+```ts
+import { Agent, run } from "@openai/agents"
+import { createMemdir } from "memdir"
+import { getOpenAIAgentsTools } from "memdir/openai-agents"
+
+const mem = createMemdir()
+const session = mem.session({
+  compactionClient: openaiClient,
+  compactionModel: "gpt-4o-mini",
+})
 
 const agent = new Agent({
-  instructions: buildSystemPrompt,
-  // getMemoryTools returns tools for your agent to manage memory.
-  tools: [...yourTools, ...getMemoryTools()],
+  instructions: () => mem.buildPrompt(),
+  tools: [...yourTools, ...getOpenAIAgentsTools(mem)],
 })
 
 await run(agent, userInput, { session })
 ```
 
-## API
+## Sleep-time consolidation & dreaming
 
-* `new PersistentSession(options?)` — creates a disk-backed session that `run()` uses to persist and restore conversation history. Resumes the previous session automatically on restart. Pass `compactionClient` and `compactionModel` to enable automatic summarisation when the conversation grows long.
-* `loadMemoryPrompt()` — returns the memory system prompt combined with the current contents of MEMORY.md. Add it to your agent's instructions so the model knows when and how to use the memory tools.
-* `getMemoryTools()` — returns the three memory tools: `memory_write`, `memory_search`, and `memory_delete`. Pass them to your agent's tool list.
-* session.clearSession() — clears the session transcript and its semantic index entries. Execute it manually If you need to clear the current session and start fresh.
+Run these in the background with any LLM callback:
 
-## How it works
+```ts
+// Idle consolidation: ADD / UPDATE / DELETE / NOOP (NOOP-first)
+await mem.consolidate({
+  complete: (prompt) => myLlmJson(prompt),
+  messages: recentMessages,
+})
 
-memory is organised in four tiers, from most to least stable:
-
-```
-┌─────────────────────────────────────────────────────┐
-│ SYSTEM PROMPT — always in context                   │
-│   MEMORY.md: curated facts, rules, references       │
-├─────────────────────────────────────────────────────┤
-│ RECENT MESSAGES — last ~50 turns, verbatim          │
-│   older turns summarised by compaction              │
-├─────────────────────────────────────────────────────┤
-│ SEMANTIC SEARCH — retrieved on demand               │
-│   memory_search over full session history           │
-├─────────────────────────────────────────────────────┤
-│ FULL TRANSCRIPT — never deleted                     │
-│   raw JSONL on disk, always queryable               │
-└─────────────────────────────────────────────────────┘
+// Nightly reflection: adds concrete tool/site quirks to AGENTS.md, writes dreams/YYYY-MM-DD.md
+await mem.dream({
+  complete: (prompt) => myLlmJson(prompt),
+  messages: todayMessages,
+})
 ```
 
-* `MEMORY.md` holds curated long-term facts. The model writes to it via memory_write when something is worth keeping across sessions — user preferences, decisions, references. memdir injects the contents into the system prompt on every turn, so those facts stay present in context without requiring a search call.
-* The semantic index covers the full session history. When the model needs context that has scrolled out of the conversation window, it calls `memory_search`, which embeds the query and finds the most relevant past exchanges by similarity. memdir runs indexing in the background every three turns so it never blocks a response.
-* Compaction prevents the context window from filling up. When the number of assistant messages and tool calls in the window exceeds the configured threshold, memdir takes the oldest turns, sends them to the compaction model for summarisation, and replaces them with a single summary message. The raw transcript on disk stays untouched — compaction only affects what sits in the live context window.
-* Session resumption happens automatically on restart. memdir reloads the last ~50 turns from disk into the context window, and the rest of the history stays available via semantic search.
+Both passes receive `SOUL.md` and optional `coreRules` as read-only context so they never duplicate rules across files, and consolidation protects live edits made while the model is running.
+
+## Hybrid search (optional embeddings)
+
+By default, `mem.search(query)` uses SQLite FTS5 BM25 across both past conversations and `MEMORY.md`. Exact names, URLs, prices, and IDs match immediately with zero ML downloads.
+
+Pass any `embedder` to enable hybrid BM25 + vector search (Reciprocal Rank Fusion):
+
+```ts
+const mem = createMemdir({
+  embedder: async (text) => getEmbeddingFromYourProvider(text),
+})
+```
+
+## Key design choices
+
+- Prompt cache friendly: static persona and rules come first; dynamic memory and lessons come last.
+- Safe compaction: never splits a tool call from its tool output, and recovers cleanly from interrupted crash turns.
+- Secret guard: `memory_write` blocks API keys, private keys, JWTs, credentials, and card numbers before writing to disk.
+- Full forget: `mem.forget(query)` removes matching entries from both `MEMORY.md` and the SQLite search index.
+- No global singletons: every `createMemdir({ dir })` instance is isolated for multi-agent apps and testing.
+
+## Development
+
+```bash
+npm run build
+npm test
+```

@@ -1,19 +1,27 @@
 import fs from "node:fs"
 import path from "node:path"
 import { randomUUID } from "node:crypto"
-import { MemorySession as SDKMemorySession, type AgentInputItem } from "@openai/agents"
-import {
-  WriteQueue,
-  atomicWrite,
-  atomicAppend,
-  readSafe,
-  parseJsonl,
-} from "./fs-utils.js"
-import { MEMORY_DIR } from "./config.js"
+import { WriteQueue, atomicWrite, fastAppend, readSafe, parseJsonl } from "./fs-utils.js"
+import { resolveMemoryDir } from "./config.js"
 
 // ---------------------------------------------------------------------------
-// Types
+// SDK-agnostic session item types (duck-type compatible with @openai/agents)
 // ---------------------------------------------------------------------------
+
+export interface ContentPart {
+  type: string
+  text?: string
+  [key: string]: unknown
+}
+
+export interface SessionItem {
+  type?: string
+  role?: string
+  status?: string
+  content?: string | ContentPart[]
+  call_id?: string
+  [key: string]: unknown
+}
 
 export interface SessionEntry {
   id: string
@@ -21,7 +29,7 @@ export interface SessionEntry {
   lastActiveAt: string
 }
 
-interface SessionData {
+interface SessionIndexData {
   current: string | null
   sessions: SessionEntry[]
 }
@@ -34,11 +42,125 @@ interface CompactionMarker {
   retainCount: number
 }
 
-type PersistedItem = (AgentInputItem & { _savedAt?: string }) | CompactionMarker
+type PersistedItem = (SessionItem & { _savedAt?: string }) | CompactionMarker
 
-interface ContentPart {
-  type: string
-  text?: string
+export interface CompactionClient {
+  chat: {
+    completions: {
+      create(options: {
+        model: string
+        messages: { role: string; content: string }[]
+      }): Promise<{ choices: [{ message: { content: string } }] }>
+    }
+  }
+}
+
+export interface PersistentSessionOptions {
+  sessionId?: string
+  dir?: string
+  initialItems?: SessionItem[]
+  onCompact?: (text: string) => Promise<string | null | undefined>
+  /** Optional OpenAI-compatible client for built-in summarization. */
+  compactionClient?: CompactionClient
+  compactionModel?: string
+  /** Optional hook called whenever a completed assistant turn is added. */
+  onTurnIndexed?: (exchange: { user: string; assistant: string; sessionId: string }) => Promise<void> | void
+  /** Optional hook called when clearSession() runs. */
+  onSessionCleared?: (sessionId: string) => Promise<void> | void
+  /** Trigger compaction when non-user items reach this count (default 25). */
+  compactionThreshold?: number
+  /** Target number of recent items to retain verbatim after compaction (default 12). */
+  retainItems?: number
+  /** Max items restored into context on restart (default 50). */
+  maxContextItems?: number
+}
+
+const COMPACTION_PROMPT = [
+  "Respond with plain text only. Do not call any tools.",
+  "Summarize the conversation so far inside <summary>...</summary> tags so the agent can continue naturally.",
+  "Preserve: user facts/constraints, key decisions, open threads, exact dates/prices/URLs, and what was being worked on at the end.",
+  "Be concise and factual.",
+].join("\n")
+
+export function formatCompactionSummary(raw: string): string {
+  let text = raw.replace(/<analysis>[\s\S]*?<\/analysis>/gi, "")
+  const match = text.match(/<summary>([\s\S]*?)<\/summary>/i)
+  if (match) text = match[1]
+  return text.trim()
+}
+
+export function extractItemText(item: SessionItem): string | null {
+  const content = item.content
+  if (!content) return null
+  if (typeof content === "string") return content.trim() || null
+  if (Array.isArray(content)) {
+    const joined = content
+      .filter((c) => c && (c.type === "input_text" || c.type === "output_text" || c.type === "text"))
+      .map((c) => c.text ?? "")
+      .join(" ")
+      .trim()
+    return joined || null
+  }
+  return null
+}
+
+export function extractLatestExchange(
+  items: SessionItem[],
+): { user: string; assistant: string } | null {
+  let assistant: string | null = null
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i]
+    const text = extractItemText(item)
+    if (!text) continue
+    if (assistant === null && (item.role === "assistant" || item.role === "model")) {
+      assistant = text
+    } else if (assistant !== null && item.role === "user") {
+      return { user: text, assistant }
+    }
+  }
+  return null
+}
+
+function isToolOutputItem(item: SessionItem): boolean {
+  const t = String(item.type ?? "").toLowerCase()
+  const role = String(item.role ?? "").toLowerCase()
+  return (
+    t === "function_call_output" ||
+    t === "tool_result" ||
+    t === "tool_response" ||
+    role === "tool"
+  )
+}
+
+function isToolCallItem(item: SessionItem): boolean {
+  const t = String(item.type ?? "").toLowerCase()
+  return t === "function_call" || t === "tool_call"
+}
+
+/**
+ * Find a compaction split index near `items.length - retainItems` that NEVER
+ * severs a tool call from its tool output.
+ */
+export function findSafeCompactionSplit(items: SessionItem[], retainItems: number): number {
+  if (items.length <= retainItems) return 0
+  let split = items.length - retainItems
+
+  // Walk backward while the kept prefix starts on an orphaned tool output
+  // or while the compacted tail ends on a dangling tool call.
+  while (
+    split > 0 &&
+    (isToolOutputItem(items[split]) || isToolCallItem(items[split - 1]))
+  ) {
+    split--
+  }
+  return split
+}
+
+function stripInternalMeta(item: SessionItem & { _savedAt?: string }): SessionItem {
+  if (!("_savedAt" in item)) return item
+  const copy = { ...item }
+  delete copy._savedAt
+  return copy
 }
 
 // ---------------------------------------------------------------------------
@@ -61,21 +183,18 @@ class SessionIndex {
     await fs.promises.mkdir(this.#dir, { recursive: true })
   }
 
-  async read(): Promise<SessionData> {
+  async read(): Promise<SessionIndexData> {
     await this.#ensureDir()
     const text = await readSafe(this.#indexPath)
     if (text) {
       try {
-        return JSON.parse(text) as SessionData
+        return JSON.parse(text) as SessionIndexData
       } catch {
         // corrupt file — fall through to bootstrap
       }
     }
-
-    // sessions.json absent or corrupt — try bootstrapping from existing files
     const bootstrapped = await this.#bootstrap()
     if (bootstrapped) return this.read()
-
     return { current: null, sessions: [] }
   }
 
@@ -86,9 +205,8 @@ class SessionIndex {
     } catch {
       return false
     }
-
     const sessionFiles = dirents.filter(
-      (d) => d.isFile() && /^session-[0-9a-f-]+\.jsonl$/.test(d.name),
+      (d) => d.isFile() && /^session-[a-zA-Z0-9_-]+\.jsonl$/.test(d.name),
     )
     if (sessionFiles.length === 0) return false
 
@@ -104,19 +222,14 @@ class SessionIndex {
         }
       }),
     )
-
-    entries.sort(
-      (a, b) =>
-        new Date(b.lastActiveAt).getTime() - new Date(a.lastActiveAt).getTime(),
-    )
-    const data: SessionData = { current: entries[0].id, sessions: entries }
+    entries.sort((a, b) => Date.parse(b.lastActiveAt) - Date.parse(a.lastActiveAt))
+    const data: SessionIndexData = { current: entries[0].id, sessions: entries }
     await atomicWrite(this.#indexPath, JSON.stringify(data, null, 2) + "\n")
     return true
   }
 
   async currentSessionId(): Promise<string | null> {
-    const data = await this.read()
-    return data.current ?? null
+    return (await this.read()).current ?? null
   }
 
   async create(sessionId: string): Promise<void> {
@@ -134,8 +247,7 @@ class SessionIndex {
     await this.#queue.run(async () => {
       await this.#ensureDir()
       const data = await this.read()
-      const exists = data.sessions.some((s) => s.id === sessionId)
-      if (!exists) {
+      if (!data.sessions.some((s) => s.id === sessionId)) {
         const now = new Date().toISOString()
         data.sessions.push({ id: sessionId, createdAt: now, lastActiveAt: now })
       }
@@ -159,22 +271,19 @@ export async function listSessions(dir: string): Promise<SessionEntry[]> {
   const text = await readSafe(path.join(dir, "sessions.json"))
   if (!text) return []
   try {
-    return (JSON.parse(text) as SessionData).sessions ?? []
+    return (JSON.parse(text) as SessionIndexData).sessions ?? []
   } catch {
     return []
   }
 }
 
-export async function readSessionItems(
-  dir: string,
-  sessionId: string,
-): Promise<AgentInputItem[]> {
+export async function readSessionItems(dir: string, sessionId: string): Promise<SessionItem[]> {
   const fp = path.join(dir, `session-${sessionId}.jsonl`)
-  return parseJsonl(await readSafe(fp)) as AgentInputItem[]
+  return parseJsonl<SessionItem>(await readSafe(fp))
 }
 
 // ---------------------------------------------------------------------------
-// JsonlSessionStore — reads/writes session-<id>.jsonl files
+// JsonlSessionStore — append-only session-<id>.jsonl
 // ---------------------------------------------------------------------------
 
 class JsonlSessionStore {
@@ -190,19 +299,17 @@ class JsonlSessionStore {
 
   async load(sessionId: string): Promise<PersistedItem[]> {
     await fs.promises.mkdir(this.#dir, { recursive: true })
-    return parseJsonl(await readSafe(this.getFilePath(sessionId))) as PersistedItem[]
+    return parseJsonl<PersistedItem>(await readSafe(this.getFilePath(sessionId)))
   }
 
   async append(sessionId: string, items: PersistedItem[]): Promise<void> {
     if (items.length === 0) return
     const jsonl = items.map((i) => JSON.stringify(i)).join("\n") + "\n"
-    await atomicAppend(this.getFilePath(sessionId), jsonl)
+    await fastAppend(this.getFilePath(sessionId), jsonl)
   }
 
-  async replace(sessionId: string, items: AgentInputItem[]): Promise<void> {
-    const jsonl = items.length
-      ? items.map((i) => JSON.stringify(i)).join("\n") + "\n"
-      : ""
+  async replace(sessionId: string, items: PersistedItem[]): Promise<void> {
+    const jsonl = items.length ? items.map((i) => JSON.stringify(i)).join("\n") + "\n" : ""
     await atomicWrite(this.getFilePath(sessionId), jsonl)
   }
 }
@@ -211,50 +318,52 @@ class JsonlSessionStore {
 // PersistentSession
 // ---------------------------------------------------------------------------
 
-export interface PersistentSessionOptions {
-  sessionId?: string
-  dir?: string
-  initialItems?: AgentInputItem[]
-  logger?: unknown
-  onCompact?: (text: string) => Promise<string | null | undefined>
-  compactionThreshold?: number
-  retainItems?: number
-}
-
 export class PersistentSession {
-  #inner: SDKMemorySession | null = null
+  #items: Array<SessionItem & { _savedAt?: string }> = []
   #sessionId!: string
   #store: JsonlSessionStore
   #index: SessionIndex
   #queue = new WriteQueue()
   #readyPromise: Promise<void>
   #onCompact?: (text: string) => Promise<string | null | undefined>
+  #onTurnIndexed?: PersistentSessionOptions["onTurnIndexed"]
+  #onSessionCleared?: PersistentSessionOptions["onSessionCleared"]
   #compactionThreshold: number
   #retainItems: number
+  #maxContextItems: number
   #compacting = false
 
-  constructor({
-    sessionId,
-    dir = MEMORY_DIR,
-    initialItems = [],
-    logger,
-    onCompact,
-    compactionThreshold = 20,
-    retainItems = 20,
-  }: PersistentSessionOptions = {}) {
+  constructor(options: PersistentSessionOptions = {}) {
+    const dir = resolveMemoryDir(options.dir)
     this.#store = new JsonlSessionStore(dir)
     this.#index = new SessionIndex(dir)
-    this.#onCompact = onCompact
-    this.#compactionThreshold = compactionThreshold
-    this.#retainItems = retainItems
-    this.#readyPromise = this.#init(sessionId, initialItems, logger)
+    this.#compactionThreshold = Math.max(4, options.compactionThreshold ?? 25)
+    this.#retainItems = Math.max(2, options.retainItems ?? 12)
+    this.#maxContextItems = Math.max(this.#retainItems, options.maxContextItems ?? 50)
+    this.#onTurnIndexed = options.onTurnIndexed
+    this.#onSessionCleared = options.onSessionCleared
+
+    if (options.onCompact) {
+      this.#onCompact = options.onCompact
+    } else if (options.compactionClient && options.compactionModel) {
+      const client = options.compactionClient
+      const model = options.compactionModel
+      this.#onCompact = async (text: string) => {
+        const res = await client.chat.completions.create({
+          model,
+          messages: [
+            { role: "system", content: COMPACTION_PROMPT },
+            { role: "user", content: text },
+          ],
+        })
+        return formatCompactionSummary(res.choices[0].message.content)
+      }
+    }
+
+    this.#readyPromise = this.#init(options.sessionId, options.initialItems ?? [])
   }
 
-  async #init(
-    sessionId: string | undefined,
-    initialItems: AgentInputItem[],
-    logger: unknown,
-  ): Promise<void> {
+  async #init(sessionId: string | undefined, initialItems: SessionItem[]): Promise<void> {
     let resolvedId: string
     if (sessionId) {
       resolvedId = sessionId
@@ -269,65 +378,57 @@ export class PersistentSession {
         await this.#index.activate(resolvedId)
       }
     }
-
-    type SDKOptions = NonNullable<ConstructorParameters<typeof SDKMemorySession>[0]>
-    this.#inner = new SDKMemorySession({
-      sessionId: resolvedId,
-      logger: logger as SDKOptions["logger"],
-    })
     this.#sessionId = resolvedId
 
-    // Full JSONL is append-only and never modified. We filter in memory when building context.
-    const rawPersistedItems = await this.#store.load(resolvedId)
+    const rawPersisted = await this.#store.load(resolvedId)
 
-    // Find the safe replay boundary: last completed assistant message or compaction marker.
-    // Everything after it came from an interrupted turn (orphaned tool calls etc.) and is
-    // excluded from the context window — but remains on disk for the full historical record.
+    // Find safe replay boundary: last completed assistant message or compaction marker.
+    // Excludes orphaned tool calls from an interrupted crash turn.
     let safeEndIdx = -1
-    for (let i = rawPersistedItems.length - 1; i >= 0; i--) {
-      const item = rawPersistedItems[i]
+    for (let i = rawPersisted.length - 1; i >= 0; i--) {
+      const item = rawPersisted[i]
+      if (item.type === "compaction_marker") {
+        safeEndIdx = i
+        break
+      }
+      const role = (item as SessionItem).role
+      const status = (item as SessionItem).status
       if (
-        (item.type === "message" &&
-          (item as { role?: string }).role === "assistant" &&
-          (item as { status?: string }).status === "completed") ||
-        item.type === "compaction_marker"
+        (role === "assistant" || role === "model") &&
+        (status === undefined || status === "completed")
       ) {
         safeEndIdx = i
         break
       }
     }
-    const allPersistedItems =
-      safeEndIdx >= 0 ? rawPersistedItems.slice(0, safeEndIdx + 1) : []
+    const safeItems = safeEndIdx >= 0 ? rawPersisted.slice(0, safeEndIdx + 1) : []
 
-    const CONTEXT_ITEMS = 100 // ~50 turns; older items remain on disk and in the semantic index
+    let lastMarkerIdx = -1
+    for (let i = safeItems.length - 1; i >= 0; i--) {
+      if (safeItems[i].type === "compaction_marker") {
+        lastMarkerIdx = i
+        break
+      }
+    }
 
-    const lastMarkerIdx = allPersistedItems.reduce(
-      (last, item, i) => (item.type === "compaction_marker" ? i : last),
-      -1,
-    )
-
-    let seedItems: AgentInputItem[]
     if (lastMarkerIdx >= 0) {
-      const marker = allPersistedItems[lastMarkerIdx] as CompactionMarker
-      const beforeMarker = allPersistedItems
+      const marker = safeItems[lastMarkerIdx] as CompactionMarker
+      const beforeMarker = safeItems
         .slice(0, lastMarkerIdx)
-        .filter(
-          (item) =>
-            item.type !== "reasoning" && item.type !== "compaction_marker",
-        ) as (AgentInputItem & { _savedAt?: string })[]
-      const afterMarker = allPersistedItems
+        .filter((i) => i.type !== "reasoning" && i.type !== "compaction_marker") as Array<
+        SessionItem & { _savedAt?: string }
+      >
+      const afterMarker = safeItems
         .slice(lastMarkerIdx + 1)
-        .filter(
-          (item) =>
-            item.type !== "reasoning" && item.type !== "compaction_marker",
-        ) as (AgentInputItem & { _savedAt?: string })[]
+        .filter((i) => i.type !== "reasoning" && i.type !== "compaction_marker") as Array<
+        SessionItem & { _savedAt?: string }
+      >
 
-      // Recover toKeep items: items before the marker that were retained at compaction time
       const keptBefore = marker.keptSince
         ? beforeMarker.filter((i) => i._savedAt && i._savedAt >= marker.keptSince!)
         : beforeMarker.slice(-marker.retainCount)
 
-      const summaryMsg: AgentInputItem = {
+      const summaryMsg: SessionItem & { _savedAt?: string } = {
         type: "message",
         role: "assistant",
         content: [
@@ -336,29 +437,25 @@ export class PersistentSession {
             text: `[Summary of earlier conversation]\n\n${marker.summary}`,
           },
         ],
-      } as AgentInputItem
-
-      const contextItems = [...keptBefore, ...afterMarker]
-      seedItems = [summaryMsg, ...contextItems.slice(-CONTEXT_ITEMS)]
-    } else {
-      // No compaction yet — seed from persisted items or initialItems
-      const persistedItems = allPersistedItems.filter(
-        (item) =>
-          item.type !== "reasoning" && item.type !== "compaction_marker",
-      ) as AgentInputItem[]
-      seedItems = (
-        persistedItems.length > 0 ? persistedItems : initialItems
-      ).slice(-CONTEXT_ITEMS)
-      if (seedItems.length > 0 && persistedItems.length === 0) {
-        // initialItems path: write to disk so they persist across restarts
-        await this.#inner.addItems(seedItems)
-        await this.#store.replace(resolvedId, await this.#inner.getItems())
-        return
+        _savedAt: marker.timestamp,
       }
-    }
 
-    if (seedItems.length > 0) {
-      await this.#inner.addItems(seedItems)
+      const combined = [...keptBefore, ...afterMarker]
+      const tail = combined.slice(-this.#maxContextItems)
+      this.#items = [summaryMsg, ...tail]
+    } else {
+      const persisted = safeItems.filter(
+        (i) => i.type !== "reasoning" && i.type !== "compaction_marker",
+      ) as Array<SessionItem & { _savedAt?: string }>
+
+      if (persisted.length > 0) {
+        this.#items = persisted.slice(-this.#maxContextItems)
+      } else if (initialItems.length > 0) {
+        const ts = new Date().toISOString()
+        const stamped = initialItems.slice(-this.#maxContextItems).map((i) => ({ ...i, _savedAt: ts }))
+        this.#items = stamped
+        await this.#store.replace(resolvedId, stamped)
+      }
     }
   }
 
@@ -367,106 +464,121 @@ export class PersistentSession {
     return this.#sessionId
   }
 
-  async getItems(limit?: number): Promise<AgentInputItem[]> {
+  async getItems(limit?: number): Promise<SessionItem[]> {
     await this.#readyPromise
-    const items = await this.#inner!.getItems(limit)
-    return items.filter((item) => item.type !== "reasoning")
+    const visible = this.#items
+      .filter((item) => item.type !== "reasoning")
+      .map(stripInternalMeta)
+    if (limit !== undefined && limit > 0) {
+      return visible.slice(-limit)
+    }
+    return visible
   }
 
-  async addItems(items: AgentInputItem[]): Promise<void> {
+  async addItems(items: SessionItem[]): Promise<void> {
     await this.#readyPromise
+    if (items.length === 0) return
+
     await this.#queue.run(async () => {
-      await this.#inner!.addItems(items)
       const ts = new Date().toISOString()
-      await this.#store.append(
-        this.#sessionId,
-        items.map((i) => ({ ...i, _savedAt: ts })),
-      )
+      const stamped = items.map((i) => ({ ...i, _savedAt: ts }))
+      this.#items.push(...stamped)
+      await this.#store.append(this.#sessionId, stamped)
       await this.#index.touch(this.#sessionId)
     })
-    await this.#runCompaction()
+
+    if (
+      this.#onTurnIndexed &&
+      items.some((i) => i.role === "assistant" || i.role === "model")
+    ) {
+      const exchange = extractLatestExchange(this.#items)
+      if (exchange) {
+        await Promise.resolve(
+          this.#onTurnIndexed({ ...exchange, sessionId: this.#sessionId }),
+        ).catch((err) => console.error("[memdir:PersistentSession] index hook failed:", err))
+      }
+    }
+
+    await this.compact()
   }
 
-  async popItem(): Promise<AgentInputItem | undefined> {
+  async popItem(): Promise<SessionItem | undefined> {
     await this.#readyPromise
     return this.#queue.run(async () => {
-      const item = await this.#inner!.popItem()
-      const items = await this.#inner!.getItems()
-      await this.#store.replace(this.#sessionId, items)
-      return item
+      const popped = this.#items.pop()
+      await this.#store.replace(this.#sessionId, this.#items)
+      return popped ? stripInternalMeta(popped) : undefined
     })
   }
 
   async clearSession(): Promise<void> {
     await this.#readyPromise
-    return this.#queue.run(async () => {
-      await this.#inner!.clearSession()
+    await this.#queue.run(async () => {
+      this.#items = []
       await this.#store.replace(this.#sessionId, [])
-      // sessions.json entry is preserved — session exists but is empty
     })
+    if (this.#onSessionCleared) {
+      await this.#onSessionCleared(this.#sessionId)
+    }
   }
 
-  async #runCompaction({ force = false }: { force?: boolean } = {}): Promise<void> {
-    if (!this.#onCompact || this.#compacting) return
+  /** Run context compaction if threshold is reached (or unconditionally with `{ force: true }`). */
+  async compact({ force = false }: { force?: boolean } = {}): Promise<boolean> {
+    if (!this.#onCompact || this.#compacting) return false
     await this.#readyPromise
-    const items = await this.#inner!.getItems()
-    // Only assistant messages and tool calls count — user messages are short
-    const candidates = items.filter(
-      (item) => !(item.type === "message" && (item as { role?: string }).role === "user"),
-    )
-    if (!force && candidates.length < this.#compactionThreshold) return
+
+    const nonUserCount = this.#items.filter((item) => item.role !== "user").length
+    if (!force && nonUserCount < this.#compactionThreshold) return false
+
+    const splitIdx = findSafeCompactionSplit(this.#items, this.#retainItems)
+    if (splitIdx < 2) return false
 
     this.#compacting = true
     try {
-      const toCompact = items.slice(0, items.length - this.#retainItems)
-      const toKeep = items.slice(items.length - this.#retainItems)
+      const toCompact = this.#items.slice(0, splitIdx)
+      const toKeep = this.#items.slice(splitIdx)
 
-      const text = toCompact
-        .filter((item) => item.type === "message")
+      const transcript = toCompact
         .map((item) => {
-          const role = (item as { role?: string }).role === "user" ? "User" : "Assistant"
-          const rawContent = (item as { content?: unknown }).content
-          const content = Array.isArray(rawContent)
-            ? (rawContent as ContentPart[])
-                .filter(
-                  (c) => c.type === "input_text" || c.type === "output_text",
-                )
-                .map((c) => c.text ?? "")
-                .join(" ")
-            : typeof rawContent === "string"
-              ? rawContent
-              : ""
-          return content.trim() ? `${role}: ${content.trim()}` : null
+          const text = extractItemText(item)
+          if (!text) return null
+          const who = item.role === "user" ? "User" : "Assistant"
+          return `${who}: ${text}`
         })
         .filter((line): line is string => line !== null)
         .join("\n")
 
-      const summary = await this.#onCompact(text)
-      if (!summary) return
+      if (!transcript.trim()) return false
 
-      const summaryItem = {
+      const summary = await this.#onCompact(transcript)
+      if (!summary || !summary.trim()) return false
+
+      const now = new Date().toISOString()
+      const summaryItem: SessionItem & { _savedAt?: string } = {
         type: "message",
         role: "assistant",
         content: [
           {
             type: "output_text",
-            text: `[Summary of earlier conversation]\n\n${summary}`,
+            text: `[Summary of earlier conversation]\n\n${summary.trim()}`,
           },
         ],
-      } as AgentInputItem
+        _savedAt: now,
+      }
 
       const marker: CompactionMarker = {
         type: "compaction_marker",
-        timestamp: new Date().toISOString(),
-        summary,
-        keptSince: (toKeep[0] as AgentInputItem & { _savedAt?: string })?._savedAt,
+        timestamp: now,
+        summary: summary.trim(),
+        keptSince: toKeep[0]?._savedAt,
         retainCount: toKeep.length,
       }
+
       await this.#queue.run(async () => {
         await this.#store.append(this.#sessionId, [marker])
-        await this.#inner!.clearSession()
-        await this.#inner!.addItems([summaryItem, ...toKeep])
+        this.#items = [summaryItem, ...toKeep]
       })
+      return true
     } finally {
       this.#compacting = false
     }
