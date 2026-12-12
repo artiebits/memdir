@@ -1,15 +1,25 @@
 {
   "name": "memdir",
-  "version": "0.0.4",
-  "description": "Memory for AI agents. Private, transparent, and model-agnostic.",
+  "version": "0.1.0",
+  "description": "Markdown brain, built-in SQLite FTS5 search, persistent sessions, and sleep-time consolidation for AI agents.",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
   "files": [
     "dist"
   ],
+  "engines": {
+    "node": ">=22.5.0"
+  },
   "scripts": {
     "prepublishOnly": "npm run build",
-    "build": "tsc"
+    "build": "tsc",
+    "test": "npm run build && node --test tests/*.test.ts"
   },
   "repository": {
     "type": "git",
@@ -20,16 +30,16 @@
   "keywords": [
     "agent-memory",
     "ai-memory",
-    "semantic-search",
-    "llm"
+    "context-engineering",
+    "fts5",
+    "llm",
+    "markdown"
   ],
+  "dependencies": {
+    "@openai/agents": "^0.8.2"
+  },
   "devDependencies": {
-    "@types/better-sqlite3": "^7.6.12",
     "@types/node": "^25.5.0",
     "typescript": "^6.0.2"
-  },
-  "dependencies": {
-    "@openai/agents": "^0.8.2",
-    "better-sqlite3": "^11.10.0"
   }
 }
